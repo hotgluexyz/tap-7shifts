@@ -64,6 +64,12 @@ class SevenShiftsStream(RESTStream):
         _REQUEST_RATE_LIMITER.wait_turn()
         return super()._request(prepared_request, context)
 
+    def validate_response(self, response: requests.Response) -> None:
+        """Share 429 cooldowns with all parallel requests."""
+        if response.status_code == 429:
+            _REQUEST_RATE_LIMITER.rate_limited()
+        super().validate_response(response)
+
     def backoff_wait_generator(self) -> Callable[..., Generator[int, Any, None]]:
         """Wait long enough to clear 7shifts' documented one-minute throttle on 429."""
         return backoff.expo(factor=5, max_value=60)  # type: ignore[return-value]
@@ -73,12 +79,12 @@ class SevenShiftsStream(RESTStream):
         return 8
 
     def request_decorator(self, func: Callable) -> Callable:
-        """Retry with deterministic waits so jitter does not under-shoot the throttle window."""
+        """Retry independently while the shared limiter controls request starts."""
         return backoff.on_exception(
             self.backoff_wait_generator,
             self.backoff_exceptions(),
             max_tries=self.backoff_max_tries,
             on_backoff=self.backoff_handler,
             giveup=giveup_oserror_not_transient_network,
-            jitter=None,
+            jitter=backoff.full_jitter,
         )(func)

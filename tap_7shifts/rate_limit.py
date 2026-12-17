@@ -4,41 +4,37 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
 
 # 7shifts documents 10 requests/second per access token; stay under for headroom
 DEFAULT_MAX_REQUESTS_PER_SECOND = 9
-_WINDOW_SECONDS = 1.0
+DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 60
 
 
 class PerSecondRateLimiter:
-    """Block until another request may start within a rolling one-second window."""
+    """Serialize request starts and share 429 cooldowns across tap threads."""
 
     def __init__(self, max_requests_per_second: int = DEFAULT_MAX_REQUESTS_PER_SECOND) -> None:
-        self._max_requests = max_requests_per_second
-        self._lock = threading.Lock()
-        # Monotonic timestamps of recent request starts (shared across tap threads)
-        self._starts: deque[float] = deque()
+        self._minimum_interval = 1.0 / max_requests_per_second
+        self._condition = threading.Condition()
+        self._next_request_at = 0.0
+        self._blocked_until = 0.0
 
     def wait_turn(self) -> None:
-        """Wait until starting a new request stays under the per-second cap."""
-        with self._lock:
+        """Wait until the request can start without exceeding the shared limit."""
+        with self._condition:
             while True:
                 now = time.monotonic()
-
-                # Compute the time before which request starts are no longer valid
-                cutoff = now - _WINDOW_SECONDS
-
-                # Drop request start times that fell outside the rolling 1s window
-                while self._starts and self._starts[0] <= cutoff:
-                    self._starts.popleft()
-                
-                # If there's room for another request, mark the start time and return
-                if len(self._starts) < self._max_requests:
-                    self._starts.append(now)
+                next_request_at = max(self._next_request_at, self._blocked_until)
+                if now >= next_request_at:
+                    self._next_request_at = now + self._minimum_interval
                     return
-                
-                # Otherwise, compute how long to sleep to make room for the next request
-                sleep_for = self._starts[0] + _WINDOW_SECONDS - now
-                if sleep_for > 0:
-                    time.sleep(sleep_for)
+                self._condition.wait(timeout=next_request_at - now)
+
+    def rate_limited(self) -> None:
+        """Extend the shared cooldown after a 429 response."""
+        with self._condition:
+            self._blocked_until = max(
+                self._blocked_until,
+                time.monotonic() + DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
+            )
+            self._condition.notify_all()
